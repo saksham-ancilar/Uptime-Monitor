@@ -1,7 +1,8 @@
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,11 +17,17 @@ from app.schemas import (
     ResponseTimePoint,
 )
 from app.stats import build_monitor_views, build_outage_view, response_time_series
+from app.tasks import check_monitor
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/monitors", tags=["monitors"])
 
 MAX_CHECKS_RETURNED = 500
 MAX_OUTAGES_RETURNED = 500
+# A directly queued check that no worker picked up within this many seconds
+# is dropped; the scheduler will have queued a newer one by then.
+IMMEDIATE_CHECK_EXPIRES = 60
 
 
 def _get_monitor(monitor_id: int, db: Session) -> Monitor:
@@ -34,13 +41,38 @@ def _view(db: Session, monitor: Monitor) -> MonitorOut:
     return build_monitor_views(db, [monitor])[0]
 
 
+def _enqueue_check(monitor_id: int) -> bool:
+    """Queue a check to run right now. False if the broker is unreachable."""
+    try:
+        check_monitor.apply_async(args=[monitor_id], expires=IMMEDIATE_CHECK_EXPIRES, retry=False)
+        return True
+    except Exception:
+        logger.warning("Could not queue a check for monitor %s", monitor_id, exc_info=True)
+        return False
+
+
+def _check_immediately(db: Session, monitor: Monitor) -> None:
+    """Check the monitor now, without also letting the scheduler pick it up.
+
+    The direct enqueue gives the user a result within a second or two. If
+    the broker cannot be reached, the monitor is marked due instead and the
+    scheduler runs the check on its next tick.
+    """
+    if not _enqueue_check(monitor.id):
+        monitor.next_check_at = func.now()
+        db.commit()
+
+
 @router.post("", response_model=MonitorOut, status_code=status.HTTP_201_CREATED)
 def create_monitor(payload: MonitorCreate, db: Session = Depends(get_db)) -> MonitorOut:
-    """Start monitoring a URL. Its first check is due immediately."""
+    """Start monitoring a URL. Its first check runs immediately."""
     monitor = Monitor(
         name=payload.display_name(),
         url=payload.url,
         interval_seconds=payload.interval_seconds,
+        # The first check is queued directly below; the scheduler takes over
+        # one interval from now.
+        next_check_at=func.now() + payload.interval_seconds * literal_column("interval '1 second'"),
     )
     db.add(monitor)
     try:
@@ -48,6 +80,7 @@ def create_monitor(payload: MonitorCreate, db: Session = Depends(get_db)) -> Mon
     except IntegrityError:
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "This URL is already being monitored")
+    _check_immediately(db, monitor)
     db.refresh(monitor)
     return _view(db, monitor)
 
@@ -97,12 +130,11 @@ def delete_monitor(monitor_id: int, db: Session = Depends(get_db)) -> Response:
 
 @router.post("/{monitor_id}/check-now", response_model=MonitorOut, status_code=status.HTTP_202_ACCEPTED)
 def check_now(monitor_id: int, db: Session = Depends(get_db)) -> MonitorOut:
-    """Make the monitor due immediately; a worker picks it up within seconds."""
+    """Run a check right now, outside the monitor's normal schedule."""
     monitor = _get_monitor(monitor_id, db)
     if monitor.paused:
         raise HTTPException(status.HTTP_409_CONFLICT, "Monitor is paused; resume it first")
-    monitor.next_check_at = func.now()
-    db.commit()
+    _check_immediately(db, monitor)
     db.refresh(monitor)
     return _view(db, monitor)
 

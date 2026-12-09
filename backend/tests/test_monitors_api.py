@@ -167,23 +167,41 @@ def test_resuming_a_paused_monitor_makes_it_due_immediately(client, db):
     assert monitor.next_check_at <= _now()
 
 
-def test_check_now_makes_the_monitor_due(client, db):
+def test_creating_a_monitor_queues_its_first_check(client, db, queued_checks):
+    monitor_id = _create(client, interval_seconds=300)["id"]
+
+    assert queued_checks == [monitor_id]
+    # The scheduler must not also run it straight away.
+    next_check_in = db.get(Monitor, monitor_id).next_check_at - _now()
+    assert timedelta(seconds=290) < next_check_in <= timedelta(seconds=300)
+
+
+def test_check_now_queues_a_check(client, queued_checks):
     monitor_id = _create(client)["id"]
-    monitor = db.get(Monitor, monitor_id)
-    monitor.next_check_at = _now() + timedelta(hours=1)
-    db.commit()
+    queued_checks.clear()
 
     assert client.post(f"/api/monitors/{monitor_id}/check-now").status_code == 202
 
-    db.refresh(monitor)
-    assert monitor.next_check_at <= _now()
+    assert queued_checks == [monitor_id]
 
 
-def test_check_now_is_refused_while_paused(client):
+def test_check_falls_back_to_the_scheduler_when_the_broker_is_down(client, db, monkeypatch):
+    from app.routers import monitors
+
+    monkeypatch.setattr(monitors, "_enqueue_check", lambda monitor_id: False)
+
+    monitor_id = _create(client, interval_seconds=300)["id"]
+
+    assert db.get(Monitor, monitor_id).next_check_at <= _now()
+
+
+def test_check_now_is_refused_while_paused(client, queued_checks):
     monitor_id = _create(client)["id"]
     client.patch(f"/api/monitors/{monitor_id}", json={"paused": True})
+    queued_checks.clear()
 
     assert client.post(f"/api/monitors/{monitor_id}/check-now").status_code == 409
+    assert queued_checks == []
 
 
 def test_delete_monitor_removes_its_history(client, db):

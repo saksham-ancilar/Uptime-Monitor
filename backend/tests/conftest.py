@@ -49,6 +49,25 @@ def _clean_tables(_schema):
         connection.execute(text("TRUNCATE monitors, checks, outages RESTART IDENTITY CASCADE"))
 
 
+@pytest.fixture(autouse=True)
+def queued_checks(monkeypatch):
+    """Capture checks the API queues instead of sending them to Redis.
+
+    Without this, tests would hand real tasks to a running worker. The list
+    holds the monitor ids queued during the test.
+    """
+    from app.routers import monitors
+
+    queued: list[int] = []
+
+    def fake_enqueue(monitor_id: int) -> bool:
+        queued.append(monitor_id)
+        return True
+
+    monkeypatch.setattr(monitors, "_enqueue_check", fake_enqueue)
+    return queued
+
+
 @pytest.fixture
 def db():
     with SessionLocal() as session:
