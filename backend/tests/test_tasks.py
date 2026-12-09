@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
+import httpx
+import pytest
 from sqlalchemy import select
 
 from app import tasks
@@ -215,3 +217,185 @@ def test_prune_deletes_only_checks_older_than_the_retention_period(db):
 
     assert tasks.prune_old_checks() == 1
     assert len(db.scalars(select(Check)).all()) == 1
+
+
+# --- Slack alerts ---------------------------------------------------------------
+
+
+class _Settings:
+    def __init__(self, webhook_url):
+        self.slack_webhook_url = webhook_url
+
+
+@pytest.fixture
+def slack_outbox(monkeypatch):
+    """Capture Slack messages instead of sending them; webhook configured."""
+    sent = []
+    monkeypatch.setattr(tasks, "get_settings", lambda: _Settings("https://hooks.slack.test/secret"))
+    monkeypatch.setattr(tasks.slack, "post_message", lambda url, payload: sent.append(payload["text"]))
+    return sent
+
+
+def _outage(db, monitor, *, ended=False, **fields):
+    started = _now() - timedelta(minutes=5)
+    outage = Outage(
+        monitor_id=monitor.id,
+        started_at=started,
+        ended_at=started + timedelta(seconds=90) if ended else None,
+        duration_seconds=90 if ended else None,
+        cause="Timed out after 10s",
+        **fields,
+    )
+    db.add(outage)
+    db.commit()
+    db.refresh(outage)
+    return outage
+
+
+def test_going_down_queues_a_down_alert(db, monkeypatch):
+    monitor = _monitor(db, status="up", consecutive_failures=1, first_failure_at=_now())
+    queued = []
+    monkeypatch.setattr(tasks, "check_url", lambda url, timeout: _result(False))
+    monkeypatch.setattr(tasks.send_slack_alert, "delay", lambda *args: queued.append(args))
+
+    tasks.check_monitor(monitor.id)
+
+    outage = db.scalars(select(Outage)).one()
+    assert queued == [(outage.id, "down")]
+
+
+def test_down_alert_is_sent_once_and_recorded(db, slack_outbox):
+    outage = _outage(db, _monitor(db))
+
+    assert tasks.send_slack_alert(outage.id, "down") is True
+    assert tasks.send_slack_alert(outage.id, "down") is True
+
+    db.refresh(outage)
+    assert slack_outbox == ["example is DOWN (https://example.com/)"]
+    assert outage.down_alert_sent_at is not None
+    assert outage.recovery_alert_sent_at is None
+
+
+def test_recovery_alert_reports_the_downtime(db, slack_outbox):
+    outage = _outage(db, _monitor(db), ended=True, down_alert_sent_at=_now())
+
+    assert tasks.send_slack_alert(outage.id, "recovered") is True
+
+    db.refresh(outage)
+    assert slack_outbox == ["example has RECOVERED after 1m 30s (https://example.com/)"]
+    assert outage.recovery_alert_sent_at is not None
+
+
+def test_recovery_alert_is_not_sent_while_the_outage_is_open(db, slack_outbox):
+    outage = _outage(db, _monitor(db), down_alert_sent_at=_now())
+
+    assert tasks.send_slack_alert(outage.id, "recovered") is False
+    assert slack_outbox == []
+
+
+def test_failed_delivery_leaves_the_alert_owed_and_hides_the_webhook(db, monkeypatch, caplog):
+    outage = _outage(db, _monitor(db))
+    monkeypatch.setattr(tasks, "get_settings", lambda: _Settings("https://hooks.slack.test/secret"))
+
+    def fail(url, payload):
+        raise httpx.ConnectError(f"cannot connect to {url}")
+
+    monkeypatch.setattr(tasks.slack, "post_message", fail)
+
+    assert tasks.send_slack_alert(outage.id, "down") is False
+
+    db.refresh(outage)
+    assert outage.down_alert_sent_at is None
+    assert "secret" not in caplog.text
+
+
+def test_without_a_webhook_the_alert_is_logged_and_marked_done(db, monkeypatch, caplog):
+    outage = _outage(db, _monitor(db))
+    monkeypatch.setattr(tasks, "get_settings", lambda: _Settings(""))
+    monkeypatch.setattr(
+        tasks.slack, "post_message", lambda *args: (_ for _ in ()).throw(AssertionError)
+    )
+
+    with caplog.at_level("WARNING"):
+        assert tasks.send_slack_alert(outage.id, "down") is True
+
+    db.refresh(outage)
+    assert outage.down_alert_sent_at is not None
+    assert "example is DOWN" in caplog.text
+
+
+def test_alert_for_a_deleted_outage_is_dropped(db, slack_outbox):
+    assert tasks.send_slack_alert(999, "down") is False
+    assert slack_outbox == []
+
+
+def test_recovery_alert_delivers_an_owed_down_alert_first(db, slack_outbox):
+    outage = _outage(db, _monitor(db), ended=True)
+
+    assert tasks.send_slack_alert(outage.id, "recovered") is True
+
+    db.refresh(outage)
+    assert slack_outbox == [
+        "example is DOWN (https://example.com/)",
+        "example has RECOVERED after 1m 30s (https://example.com/)",
+    ]
+    assert outage.down_alert_sent_at is not None
+    assert outage.recovery_alert_sent_at is not None
+
+
+def test_recovery_alert_waits_while_the_down_alert_cannot_be_delivered(db, monkeypatch):
+    outage = _outage(db, _monitor(db), ended=True)
+    attempts = []
+    monkeypatch.setattr(tasks, "get_settings", lambda: _Settings("https://hooks.slack.test/secret"))
+
+    def fail(url, payload):
+        attempts.append(payload["text"])
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(tasks.slack, "post_message", fail)
+
+    assert tasks.send_slack_alert(outage.id, "recovered") is False
+
+    db.refresh(outage)
+    assert attempts == ["example is DOWN (https://example.com/)"]
+    assert outage.down_alert_sent_at is None
+    assert outage.recovery_alert_sent_at is None
+
+
+def test_unknown_alert_kind_is_rejected(db):
+    with pytest.raises(ValueError):
+        tasks.send_slack_alert(1, "exploded")
+
+
+def test_retry_queues_one_task_per_outage_with_undelivered_alerts(db, monkeypatch):
+    monitor = _monitor(db)
+    delivered = _outage(db, monitor, ended=True, down_alert_sent_at=_now(), recovery_alert_sent_at=_now())
+    recovery_owed = _outage(db, monitor, ended=True, down_alert_sent_at=_now())
+    both_owed = _outage(db, monitor, ended=True)
+    open_owed = _outage(db, _monitor(db, url="https://other.example/"))
+    open_delivered = _outage(db, _monitor(db, url="https://third.example/"), down_alert_sent_at=_now())
+    queued = []
+    monkeypatch.setattr(tasks.send_slack_alert, "delay", lambda *args: queued.append(args))
+
+    assert tasks.retry_pending_alerts() == 3
+
+    assert sorted(queued) == sorted(
+        [
+            (recovery_owed.id, "recovered"),
+            # Delivers the owed down alert first, then the recovery.
+            (both_owed.id, "recovered"),
+            (open_owed.id, "down"),
+        ]
+    )
+    assert {delivered.id, open_delivered.id}.isdisjoint(outage_id for outage_id, _ in queued)
+
+
+def test_retry_gives_up_on_alerts_older_than_a_day(db, monkeypatch):
+    monitor = _monitor(db)
+    db.add(Outage(monitor_id=monitor.id, started_at=_now() - timedelta(hours=25)))
+    db.commit()
+    queued = []
+    monkeypatch.setattr(tasks.send_slack_alert, "delay", lambda *args: queued.append(args))
+
+    assert tasks.retry_pending_alerts() == 0
+    assert queued == []

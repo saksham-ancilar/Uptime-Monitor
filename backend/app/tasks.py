@@ -1,22 +1,25 @@
-"""Background tasks: scheduling checks, running them, and cleaning up."""
+"""Background tasks: scheduling checks, running them, alerting and cleaning up."""
 
 import logging
 from datetime import timedelta
 
-from sqlalchemy import case, delete, func, literal_column, select, update
+import httpx
+from sqlalchemy import case, delete, func, literal_column, or_, select, update
 from sqlalchemy.orm import Session
 
+from app import slack
 from app.celery_app import celery_app
 from app.checker import CheckResult, check_url
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Check, Monitor, Outage
+from app.slack import ALERT_DOWN, ALERT_RECOVERED
 from app.transitions import MonitorState, apply_check
 
 logger = logging.getLogger(__name__)
 
-ALERT_DOWN = "down"
-ALERT_RECOVERED = "recovered"
+# Alerts still undelivered after this long are given up on.
+ALERT_RETRY_WINDOW = timedelta(hours=24)
 
 _ONE_SECOND = literal_column("interval '1 second'")
 
@@ -181,6 +184,128 @@ def check_monitor(monitor_id: int) -> None:
     if alert is not None:
         outage_id, kind = alert
         logger.warning("Monitor %s (%s) is now %s (outage %s)", monitor_id, url, kind, outage_id)
+        send_slack_alert.delay(outage_id, kind)
+
+
+def _deliver(db: Session, outage: Outage, kind: str, webhook_url: str) -> bool:
+    """Send one alert for a locked outage row and record that it was sent.
+
+    Without a webhook the alert is logged and counts as delivered, so adding
+    a webhook later does not replay old alerts. Returns False if Slack did
+    not accept the message.
+    """
+    monitor = outage.monitor
+    payload = slack.build_message(
+        kind,
+        name=monitor.name,
+        url=monitor.url,
+        started_at=outage.started_at,
+        ended_at=outage.ended_at,
+        duration_seconds=outage.duration_seconds,
+        cause=outage.cause,
+    )
+
+    if not webhook_url:
+        logger.warning("SLACK_WEBHOOK_URL is not set; alert not sent: %s", payload["text"])
+    else:
+        try:
+            slack.post_message(webhook_url, payload)
+        except httpx.HTTPError as exc:
+            # The exception text contains the webhook URL, which is a secret,
+            # so only its type and status are logged.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            logger.error(
+                "Slack alert failed (%s%s), will retry: %s",
+                type(exc).__name__,
+                f", HTTP {status}" if status else "",
+                payload["text"],
+            )
+            return False
+        logger.info("Slack alert sent: %s", payload["text"])
+
+    if kind == ALERT_DOWN:
+        outage.down_alert_sent_at = func.now()
+    else:
+        outage.recovery_alert_sent_at = func.now()
+    # Committed straight away: a message Slack has accepted must never be
+    # sent again, whatever happens next.
+    db.commit()
+    return True
+
+
+@celery_app.task(name="app.tasks.send_slack_alert")
+def send_slack_alert(outage_id: int, kind: str) -> bool:
+    """Tell Slack that a site went down or recovered.
+
+    Delivery is recorded on the outage row, which makes this safe to call
+    any number of times: an alert that was already delivered is skipped.
+    Returns True once the alert is delivered, False while it is still owed
+    (``retry_pending_alerts`` tries again every minute).
+
+    A recovery alert first delivers the down alert if that is still owed,
+    so Slack never shows "recovered" before "down" for the same outage.
+    """
+    if kind not in (ALERT_DOWN, ALERT_RECOVERED):
+        raise ValueError(f"Unknown alert kind: {kind!r}")
+    webhook_url = get_settings().slack_webhook_url
+
+    with SessionLocal() as db:
+
+        def locked_outage() -> Outage | None:
+            # The row lock stops two workers from sending the same alert.
+            return db.execute(
+                select(Outage).where(Outage.id == outage_id).with_for_update()
+            ).scalar_one_or_none()
+
+        outage = locked_outage()
+        if outage is None:
+            return False
+
+        if outage.down_alert_sent_at is None:
+            if not _deliver(db, outage, ALERT_DOWN, webhook_url):
+                db.rollback()
+                return False
+            # The commit released the lock; take it again before going on.
+            outage = locked_outage()
+            if outage is None:
+                return False
+        if kind == ALERT_DOWN:
+            return True
+
+        if outage.recovery_alert_sent_at is not None:
+            return True
+        if outage.ended_at is None:
+            return False
+        if not _deliver(db, outage, ALERT_RECOVERED, webhook_url):
+            db.rollback()
+            return False
+        return True
+
+
+@celery_app.task(name="app.tasks.retry_pending_alerts")
+def retry_pending_alerts() -> int:
+    """Queue again every recent alert that has not been delivered. Run by beat."""
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(Outage.id, Outage.ended_at, Outage.recovery_alert_sent_at)
+            .where(
+                Outage.started_at >= func.now() - ALERT_RETRY_WINDOW,
+                or_(
+                    Outage.down_alert_sent_at.is_(None),
+                    Outage.ended_at.is_not(None) & Outage.recovery_alert_sent_at.is_(None),
+                ),
+            )
+            .order_by(Outage.started_at)
+        ).all()
+
+    for row in rows:
+        # A recovery alert also delivers a down alert that is still owed, so
+        # one task per outage is enough and the two stay in order.
+        recovered = row.ended_at is not None and row.recovery_alert_sent_at is None
+        send_slack_alert.delay(row.id, ALERT_RECOVERED if recovered else ALERT_DOWN)
+    if rows:
+        logger.info("Re-queued undelivered alerts for %d outage(s)", len(rows))
+    return len(rows)
 
 
 @celery_app.task(name="app.tasks.prune_old_checks")

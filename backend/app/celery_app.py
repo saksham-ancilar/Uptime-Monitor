@@ -37,6 +37,11 @@ celery_app.conf.update(
             # A tick that was not picked up in time is superseded by the next.
             "options": {"expires": DISPATCH_EVERY_SECONDS},
         },
+        "retry-pending-alerts": {
+            "task": "app.tasks.retry_pending_alerts",
+            "schedule": 60.0,
+            "options": {"expires": 60.0},
+        },
         "prune-old-checks": {
             "task": "app.tasks.prune_old_checks",
             "schedule": crontab(hour=3, minute=0),
