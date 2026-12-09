@@ -1,5 +1,6 @@
 import { Link, Route, Routes } from "react-router-dom";
 import { Dashboard } from "./pages/Dashboard";
+import { MonitorDetail } from "./pages/MonitorDetail";
 
 function Logo() {
   return (
@@ -41,6 +42,7 @@ export function App() {
       <main className="page">
         <Routes>
           <Route path="/" element={<Dashboard />} />
+          <Route path="/monitors/:id" element={<MonitorDetail />} />
           <Route path="*" element={<NotFound />} />
         </Routes>
       </main>

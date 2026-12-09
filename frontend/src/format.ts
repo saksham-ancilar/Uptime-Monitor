@@ -22,10 +22,11 @@ export function formatDateTime(iso: string): string {
   return dateTime.format(new Date(iso));
 }
 
-/** Axis tick: time of day for short ranges, the date for long ones. */
-export function formatAxisTime(timestamp: number, rangeHours: number): string {
+/** Axis tick: time of day when the axis spans up to a day, otherwise the date. */
+export function formatAxisTime(timestamp: number, spanMs: number): string {
   const date = new Date(timestamp);
-  if (rangeHours <= 24) return timeOnly.format(date);
+  if (spanMs <= 24 * 3_600_000) return timeOnly.format(date);
+  if (spanMs <= 3 * 24 * 3_600_000) return dayAndTime.format(date);
   return dayOnly.format(date);
 }
 
