@@ -266,6 +266,28 @@ def test_response_times_are_averaged_per_bucket_within_the_window(client, db):
     assert failed["bucket_start"] < succeeded["bucket_start"]
 
 
+def test_response_times_use_fine_buckets_for_a_short_history(client, db):
+    monitor_id = _create(client, interval_seconds=30)["id"]
+    now = _now()
+    db.add_all(
+        Check(monitor_id=monitor_id, checked_at=now - timedelta(seconds=30 * i + 5), is_up=True, response_time_ms=40)
+        for i in range(10)
+    )
+    db.commit()
+
+    # Five minutes of history, asked for over 30 days: still one point per check.
+    points = client.get(f"/api/monitors/{monitor_id}/response-times", params={"hours": 720}).json()
+
+    assert len(points) == 10
+    assert all(point["checks"] == 1 for point in points)
+
+
+def test_response_times_are_empty_without_checks(client):
+    monitor_id = _create(client)["id"]
+
+    assert client.get(f"/api/monitors/{monitor_id}/response-times").json() == []
+
+
 def test_response_times_never_exceed_the_point_budget(client, db):
     monitor_id = _create(client, interval_seconds=30)["id"]
     now = _now()

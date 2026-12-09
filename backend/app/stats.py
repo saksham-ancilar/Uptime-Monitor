@@ -132,7 +132,20 @@ def response_time_series(
     min_bucket_seconds: int,
     max_points: int = MAX_CHART_POINTS,
 ) -> list[ResponseTimePoint]:
-    """Checks since ``since``, aggregated into at most ``max_points`` buckets."""
+    """Checks since ``since``, aggregated into at most ``max_points`` buckets.
+
+    Buckets are sized to the history that exists, not to the requested
+    range: a site added ten minutes ago gets fine-grained points even when
+    the last 30 days are asked for, instead of one coarse bucket.
+    """
+    first_check_at = db.scalar(
+        select(func.min(Check.checked_at)).where(
+            Check.monitor_id == monitor_id, Check.checked_at >= since
+        )
+    )
+    if first_check_at is None:
+        return []
+    since = first_check_at
     now = datetime.now(timezone.utc)
     span_seconds = max(1, int((now - since).total_seconds()))
     bucket_seconds = max(min_bucket_seconds, math.ceil(span_seconds / max_points))
