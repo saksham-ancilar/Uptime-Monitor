@@ -4,6 +4,9 @@ sqlalchemy==2.0.36
 psycopg[binary]==3.2.3
 alembic==1.14.0
 pydantic-settings==2.7.0
-redis==5.2.1
+celery==5.7.0
+# Pinned with celery: an unpinned kombu can require a newer redis client.
+kombu==5.7.0
+redis==6.4.0
 httpx==0.28.1
 pytest==8.3.4
