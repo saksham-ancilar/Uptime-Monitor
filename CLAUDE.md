@@ -4,13 +4,13 @@ Self-hosted website uptime monitor. A URL is added in the React frontend, Celery
 
 ## Git rules (hard rules)
 
-1. **The user is the only one who pushes.** Never run `git push` in any form. Never create, delete or modify anything on the GitHub remote (repository, branches, tags, pull requests, releases). When work is ready, say which branch is ready and let the user push it.
-2. **No Claude attribution.** Commits and pull request text must not contain `Co-Authored-By: Claude …`, "Generated with Claude Code", or any other line naming Claude or Anthropic as author or collaborator. Commits carry only the user's configured git identity. Never change `git config user.name` / `user.email`.
+1. **Claude pushes on the user's behalf.** After a change is verified and committed, push the branch to `origin` with a plain `git push` (`-u` the first time) using the user's own credentials. Pushes are always made as the user; nothing pushed may identify Claude (see rule 2). Do not merge pull requests, delete remote branches or tags, or change repository settings unless the user asks.
+2. **No Claude attribution — Claude is never a collaborator.** Commits and pull request text must not contain `Co-Authored-By: Claude …`, "Generated with Claude Code", or any other line naming Claude or Anthropic as author or collaborator. Commits carry only the user's configured git identity. Never change `git config user.name` / `user.email`.
 3. **Conventional Commits.** `type(scope): imperative summary`, summary under ~72 characters, body explaining *why* when it is not obvious.
    - Types: `feat`, `fix`, `test`, `docs`, `chore`, `refactor`, `ci`
    - Scopes: `api`, `worker`, `frontend`, `compose`, `db`
 4. **Small, atomic commits.** One logical change per commit, and only after it has been verified working.
-5. **Feature branches.** Never commit directly to `main` after the initial commit. Branch from an up-to-date `main` (`feat/…`, `fix/…`, `docs/…`); the user merges through a pull request, or explicitly asks for a local merge.
+5. **Feature branches.** Never commit or push directly to `main` after the initial commit. Branch from an up-to-date `main` (`feat/…`, `fix/…`, `docs/…`) and push the branch; the user merges through a pull request, or explicitly asks for a local merge.
 6. **Never commit secrets.** `.env` stays untracked; `.env.example` holds placeholders only. Check `git status` and the staged diff before every commit, and stage files by name rather than `git add -A`.
 7. **Never rewrite pushed history.** No force-push, and no amend, rebase or reset of commits that may already be on the remote.
 
