@@ -14,6 +14,13 @@ x-backend-env: &backend-env
   RETRY_INTERVAL_SECONDS: ${RETRY_INTERVAL_SECONDS:-10}
   CHECK_RETENTION_DAYS: ${CHECK_RETENTION_DAYS:-30}
 
+# api, worker and beat run the same image with different commands.
+x-backend: &backend
+  build: ./backend
+  image: uptime-monitor-backend
+  restart: unless-stopped
+  environment: *backend-env
+
 services:
   db:
     image: postgres:16-alpine
@@ -39,10 +46,9 @@ services:
       timeout: 3s
       retries: 10
 
+  # REST API. Applies database migrations before it starts serving.
   api:
-    build: ./backend
-    restart: unless-stopped
-    environment: *backend-env
+    <<: *backend
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
@@ -60,6 +66,49 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
+
+  # Runs the checks. Add capacity with:  docker compose up --scale worker=3
+  worker:
+    <<: *backend
+    command: celery -A app.celery_app worker --loglevel=INFO --concurrency=${WORKER_CONCURRENCY:-8}
+    depends_on:
+      # Waiting for the api guarantees the migrations have been applied.
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.celery_app inspect ping -d celery@$$HOSTNAME --timeout 5"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+
+  # Schedules the checks. Must stay at exactly one instance.
+  beat:
+    <<: *backend
+    command: celery -A app.celery_app beat --loglevel=INFO --schedule /tmp/celerybeat-schedule
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # The web app. nginx serves the built React site and proxies /api to the api.
+  frontend:
+    build: ./frontend
+    image: uptime-monitor-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   db-data:
